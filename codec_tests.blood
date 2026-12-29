@@ -1,0 +1,224 @@
+namespace blood_iso8583
+
+// =============================================================================
+// 2. Exhaustive Wire Codec (ASCII/BCD, Fixed/LLVAR/LLLVAR, Framing & Fuzz) Tests
+// =============================================================================
+
+test "0100 auth and 0400 secondary-bitmap roundtrips in ASCII, BCD, and 2-byte TCP framing" {
+    let spec: Spec = Spec.iso_1987_default()
+    let msg: Message = Message.new(MTI_AUTH_REQ)
+    msg.set_field_with_spec(2u8, "4111112222331111", spec)?
+    msg.set_field_with_spec(3u8, "000000", spec)?
+    msg.set_field_with_spec(4u8, "000000004995", spec)?
+    msg.set_field_with_spec(7u8, "1230031500", spec)?
+    msg.set_field_with_spec(11u8, "654321", spec)?
+    msg.set_field_with_spec(22u8, "051", spec)? // Odd-length BCD numeric!
+    msg.set_field_with_spec(35u8, "4111112222331111=28122011234567890", spec)?
+    // Alpha exact printable boundaries: space (0x20) and tilde '~' (0x7E)
+    msg.set_field_with_spec(41u8, " TERM ~!", spec)?
+    msg.set_field_with_spec(49u8, "909", spec)? // Odd-length BCD numeric with '9' boundary!
+    msg.set_field_with_spec(52u8, "0123456789abcdef", spec)?
+    msg.set_field_with_spec(55u8, "5A084111112222331111", spec)?
+    msg.set_field_with_spec(70u8, "301", spec)?
+    msg.set_field_with_spec(102u8, "ACCT-99887766", spec)?
+    msg.set_field_with_spec(128u8, "AABBCCDDEEFF0011", spec)?
+    assert msg.has_secondary()
+
+    for fmt in [WireFormat.Ascii, WireFormat.Bcd] {
+        let w: Vec<u8> = encode(msg, spec, fmt)?
+        assert decode(w, spec, fmt)? == msg
+        let f: Vec<u8> = encode_framed(msg, spec, fmt)?
+        assert decode_framed(f, spec, fmt)? == msg
+    }
+}
+
+test "encode and set_field_with_spec reject odd hex, bad numerics, non-printable alpha, and length extremes" {
+    let spec: Spec = Spec.iso_1987_default()
+    let m: Message = Message.new(MTI_AUTH_REQ)
+
+    // set_field_with_spec checks
+    assert (try m.set_field_with_spec(52u8, "0123456789abcde", spec)) == .Err(Error.InvalidHex)
+    assert (try m.set_field_with_spec(52u8, "ZZZZZZZZZZZZZZZZ", spec)) == .Err(Error.InvalidHex)
+    assert (try m.set_field_with_spec(3u8, "00000/", spec)) == .Err(Error.InvalidNumericValue)
+    assert (try m.set_field_with_spec(3u8, "00000:", spec)) == .Err(Error.InvalidNumericValue)
+    assert (try m.set_field_with_spec(3u8, "00000", spec)) == .Err(Error.FieldLengthMismatch)
+    assert (try m.set_field_with_spec(41u8, "TERM\x1F001", spec)) == .Err(Error.InvalidAlphaValue)
+    assert (try m.set_field_with_spec(41u8, "TERM\x7F001", spec)) == .Err(Error.InvalidAlphaValue)
+
+    // Raw set_field -> encode catches every error (and encode_into stays atomic!)
+    let bad_hex: Message = Message.new(MTI_AUTH_REQ)
+    bad_hex.set_field(52u8, "0123456789abcde")?
+    assert (try encode(bad_hex, spec, WireFormat.Ascii)) == .Err(Error.InvalidHex)
+
+    let bad_num_low: Message = Message.new(MTI_AUTH_REQ)
+    bad_num_low.set_field(3u8, "00000/")?
+    assert (try encode(bad_num_low, spec, WireFormat.Ascii)) == .Err(Error.InvalidNumericValue)
+    assert (try encode(bad_num_low, spec, WireFormat.Bcd)) == .Err(Error.InvalidNumericValue)
+
+    let bad_num_hi: Message = Message.new(MTI_AUTH_REQ)
+    bad_num_hi.set_field(22u8, ":51")? // odd-length numeric bad digit
+    assert (try encode(bad_num_hi, spec, WireFormat.Bcd)) == .Err(Error.InvalidNumericValue)
+
+    let bad_fixed_len: Message = Message.new(MTI_AUTH_REQ)
+    bad_fixed_len.set_field(3u8, "12345")?
+    assert (try encode(bad_fixed_len, spec, WireFormat.Ascii)) == .Err(Error.FieldLengthMismatch)
+
+    // LLVAR exact min (12), exact max (19), min-1 (11), max+1 (20), and max==99 custom spec!
+    let pan_spec: Spec = Spec.iso_1987_default().with_override(FieldSpec {
+        field: 60u8, length_kind: LengthKind.Llvar, min_len: 1, max_len: 99,
+        encoding: FieldEncoding.Alpha, sensitivity: Sensitivity.Public,
+    })?
+    let ll_spec: Spec = pan_spec.with_override(FieldSpec {
+        field: 61u8, length_kind: LengthKind.Lllvar, min_len: 2, max_len: 999,
+        encoding: FieldEncoding.Alpha, sensitivity: Sensitivity.Public,
+    })?
+
+    let m_ll: Message = Message.new(MTI_AUTH_REQ)
+    m_ll.set_field(2u8, "123456789012")? // exact min 12
+    assert decode(encode(m_ll, ll_spec, WireFormat.Bcd)?, ll_spec, WireFormat.Bcd)? == m_ll
+    m_ll.set_field(2u8, "1234567890123456789")? // exact max 19
+    assert decode(encode(m_ll, ll_spec, WireFormat.Ascii)?, ll_spec, WireFormat.Ascii)? == m_ll
+    m_ll.set_field(2u8, "12345678901")? // min - 1
+    assert (try encode(m_ll, ll_spec, WireFormat.Ascii)) == .Err(Error.FieldLengthMismatch)
+    m_ll.set_field(2u8, "12345678901234567890")? // max + 1
+    assert (try encode(m_ll, ll_spec, WireFormat.Ascii)) == .Err(Error.FieldTooLong)
+
+    // Exact LLVAR=99 and LLLVAR=999 roundtrip in BOTH ASCII & BCD!
+    let s99: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..99 { s99.push_byte('A') }
+    let s999: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..999 { s999.push_byte('B') }
+    let m_max: Message = Message.new(MTI_AUTH_REQ)
+    m_max.set_field_with_spec(60u8, s99.to_str()?, ll_spec)?
+    m_max.set_field_with_spec(61u8, s999.to_str()?, ll_spec)?
+    assert decode(encode(m_max, ll_spec, WireFormat.Ascii)?, ll_spec, WireFormat.Ascii)? == m_max
+    assert decode(encode(m_max, ll_spec, WireFormat.Bcd)?, ll_spec, WireFormat.Bcd)? == m_max
+
+    // LLVAR=100, LLLVAR=1 (< min 2), LLLVAR=1000 rejected!
+    let s100: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..100 { s100.push_byte('A') }
+    let m_over_ll: Message = Message.new(MTI_AUTH_REQ)
+    m_over_ll.set_field(60u8, s100.to_str()?)?
+    assert (try encode(m_over_ll, ll_spec, WireFormat.Ascii)) == .Err(Error.FieldTooLong)
+    let m_short_lll: Message = Message.new(MTI_AUTH_REQ)
+    m_short_lll.set_field(61u8, "X")?
+    assert (try encode(m_short_lll, ll_spec, WireFormat.Ascii)) == .Err(Error.FieldLengthMismatch)
+    let s1000: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..1000 { s1000.push_byte('B') }
+    let m_over_lll: Message = Message.new(MTI_AUTH_REQ)
+    m_over_lll.set_field(61u8, s1000.to_str()?)?
+    assert (try encode(m_over_lll, ll_spec, WireFormat.Ascii)) == .Err(Error.FieldTooLong)
+
+    // Atomic encode_into rollback on mid-encode error
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("KEEP")
+    assert (try encode_into(bad_num_low, spec, WireFormat.Ascii, mut out)) == .Err(Error.InvalidNumericValue)
+    assert out.len() == 4
+
+    // encode_framed > 65_535 bytes fails FieldTooLong!
+    let huge_spec: Spec = Spec.iso_1987_default()
+    let huge_msg: Message = Message.new(MTI_AUTH_REQ)
+    let v999: str = s999.to_str()?
+    for de_i in 66..=131 {
+        if de_i <= 128 {
+            huge_spec = huge_spec.with_override(FieldSpec {
+                field: de_i.to_u8(), length_kind: LengthKind.Lllvar, min_len: 1, max_len: 999,
+                encoding: FieldEncoding.Alpha, sensitivity: Sensitivity.Public,
+            })?
+            huge_msg.set_field_with_spec(de_i.to_u8(), v999, huge_spec)?
+        }
+    }
+    // Add 4 primary LLLVAR fields so total > 65_535 bytes (67 * ~1002 = ~67_134 bytes!)
+    for de_p in [56u8, 57u8, 58u8, 59u8] {
+        huge_spec = huge_spec.with_override(FieldSpec {
+            field: de_p, length_kind: LengthKind.Lllvar, min_len: 1, max_len: 999,
+            encoding: FieldEncoding.Alpha, sensitivity: Sensitivity.Public,
+        })?
+        huge_msg.set_field_with_spec(de_p, v999, huge_spec)?
+    }
+    assert (try encode_framed(huge_msg, huge_spec, WireFormat.Ascii)) == .Err(Error.FieldTooLong)
+}
+
+test "wire decode rejects exact header/prefix truncations, invalid BCD nibbles, odd padding, and trailing bytes" {
+    let spec: Spec = Spec.iso_1987_default()
+
+    // Exact MTI/frame length boundaries (4B ASCII bad MTI -> InvalidMti vs 3B -> TruncatedFrame; 2B BCD bad MTI -> InvalidBcdNibble vs 1B -> TruncatedFrame)
+    assert (try decode(b"010", spec, WireFormat.Ascii)) == .Err(Error.TruncatedFrame)
+    assert (try decode(b"01A0", spec, WireFormat.Ascii)) == .Err(Error.InvalidMti)
+    assert (try decode(b"\x01", spec, WireFormat.Bcd)) == .Err(Error.TruncatedFrame)
+    assert (try decode(b"\x0A\x00", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    assert (try decode_framed(b"\x00", spec, WireFormat.Bcd)) == .Err(Error.TruncatedFrame)
+    // 2-byte framed header declaring 0-byte payload reaches decode() -> TruncatedFrame; trailing byte -> TrailingBytes!
+    assert (try decode_framed(b"\x00\x00\xFF", spec, WireFormat.Bcd)) == .Err(Error.TrailingBytes)
+
+    // ASCII Numeric invalid digit on decode (DE3 = 6 digits)
+    assert (try decode(b"0100200000000000000000000/", spec, WireFormat.Ascii)) == .Err(Error.InvalidNumericValue)
+    assert (try decode(b"0100200000000000000000000:", spec, WireFormat.Ascii)) == .Err(Error.InvalidNumericValue)
+
+    // ASCII LLVAR prefix invalid chars & exact 2B prefix truncation (DE2 bit = 0x4000...)
+    assert (try decode(b"010040000000000000001", spec, WireFormat.Ascii)) == .Err(Error.TruncatedFrame)
+    assert (try decode(b"01004000000000000000/2", spec, WireFormat.Ascii)) == .Err(Error.InvalidLengthPrefix)
+    assert (try decode(b"01004000000000000000:2", spec, WireFormat.Ascii)) == .Err(Error.InvalidLengthPrefix)
+    // ASCII LLLVAR prefix invalid & exact 3B truncation (DE48 = bit 48 -> primary bit 16 = 0x0000000000010000)
+    assert (try decode(b"0100000000000001000012", spec, WireFormat.Ascii)) == .Err(Error.TruncatedFrame)
+    assert (try decode(b"0100000000000001000012A", spec, WireFormat.Ascii)) == .Err(Error.InvalidLengthPrefix)
+
+    // BCD LLVAR prefix: 0B -> TruncatedFrame, hi>9 (0xA0) -> InvalidBcdNibble, lo>9 (0x0A) -> InvalidBcdNibble
+    assert (try decode(b"\x01\x00\x40\x00\x00\x00\x00\x00\x00\x00", spec, WireFormat.Bcd)) == .Err(Error.TruncatedFrame)
+    assert (try decode(b"\x01\x00\x40\x00\x00\x00\x00\x00\x00\x00\xA0", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    assert (try decode(b"\x01\x00\x40\x00\x00\x00\x00\x00\x00\x00\x0A", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+
+    // BCD LLLVAR prefix (DE48 = 0x0000000000010000): 1B -> TruncatedFrame, d3!=0, d2>9, d1>9, d0>9 -> InvalidBcdNibble
+    assert (try decode(b"\x01\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00", spec, WireFormat.Bcd)) == .Err(Error.TruncatedFrame)
+    assert (try decode(b"\x01\x00\x00\x00\x00\x00\x00\x01\x00\x00\x10\x01A", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    assert (try decode(b"\x01\x00\x00\x00\x00\x00\x00\x01\x00\x00\x0A\x01A", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    assert (try decode(b"\x01\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\xA1A", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    assert (try decode(b"\x01\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x0AA", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+
+    // BCD Numeric body: hi>9, lo>9, AND odd-length non-zero leading nibble (DE22 = 3 digits -> 2 bytes, bit 22 = 0x0000040000000000)
+    assert (try decode(b"\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00\x0A\x51", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    assert (try decode(b"\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\xA1", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    assert (try decode(b"\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00\x10\x51", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    // Valid odd-length DE22 with '9' nibbles (0x09 0x99 -> "999")
+    let m999: Message = decode(b"\x01\x00\x00\x00\x04\x00\x00\x00\x00\x00\x09\x99", spec, WireFormat.Bcd)?
+    assert m999.raw_field_unsafe(22u8) == .Some("999")
+}
+
+test "structure-aware & random seeded fuzz: mutations across all 4 wire modes never trap" (seed: u64, mut t: std.Tape) {
+    let spec: Spec = Spec.iso_1987_default()
+    for _ in 0..25 {
+        let msg: Message = Message.new(if t.pick(2) == 0 { MTI_AUTH_REQ } else { MTI_REVERSAL_REQ })
+        msg.set_field_with_spec(3u8, "000000", spec)?
+        msg.set_field_with_spec(4u8, "000000001234", spec)?
+        if t.pick(2) == 1 { msg.set_field_with_spec(2u8, "4111112222331111", spec)? }
+        if t.pick(2) == 1 { msg.set_field_with_spec(41u8, "TERM0001", spec)? }
+        if t.pick(2) == 1 { msg.set_field_with_spec(55u8, "5A084111112222331111", spec)? }
+        if t.pick(2) == 1 {
+            msg.set_field_with_spec(70u8, "301", spec)?
+            msg.set_field_with_spec(128u8, "AABBCCDDEEFF0011", spec)?
+        }
+        let fmt: WireFormat = if t.pick(2) == 0 { WireFormat.Ascii } else { WireFormat.Bcd }
+        let wire: Vec<u8> = encode(msg, spec, fmt)?
+        assert decode(wire, spec, fmt)? == msg
+        let framed: Vec<u8> = encode_framed(msg, spec, fmt)?
+        assert decode_framed(framed, spec, fmt)? == msg
+
+        let cut_w: u64 = t.pick(wire.len())
+        let trunc_w: Vec<u8> = []
+        for i in 0..cut_w { trunc_w.push(wire[i]) }
+        assert (try decode(trunc_w, spec, fmt)).is_err()
+
+        let ext_w: Vec<u8> = wire.clone()
+        ext_w.push(0xFFu8)
+        assert (try decode(ext_w, spec, fmt)).is_err()
+
+        let len: u64 = t.pick(72)
+        let rand_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len { rand_buf.push_byte(t.pick(256).to_u8()) }
+        let _ = try decode(rand_buf, spec, WireFormat.Ascii)
+        let _ = try decode(rand_buf, spec, WireFormat.Bcd)
+        let _ = try decode_framed(rand_buf, spec, WireFormat.Ascii)
+        let _ = try decode_framed(rand_buf, spec, WireFormat.Bcd)
+    }
+    assert seed < std.u64.MAX
+}
