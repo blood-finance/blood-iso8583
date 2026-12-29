@@ -23,7 +23,7 @@
 ## Install
 
 ```sh
-blood pkg add github:blood-finance/blood-iso8583@v0.1.0
+blood pkg add github:blood-finance/blood-iso8583@v0.1.0 --name blood_iso8583
 ```
 
 ## Verification & Benchmarks
