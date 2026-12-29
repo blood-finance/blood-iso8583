@@ -103,10 +103,47 @@ test "PCI-DSS spec-driven & default-deny redaction covers PAN, Track, PIN, DE48,
     assert logged.contains("DE102=[REDACTED]")
     assert logged.contains("DE41=TERM0009")
 
-    // Short PAN (< 16 digits) MUST NOT reveal BIN (only last 4 digits exposed).
+    // Short PAN (< 16 digits) MUST NOT reveal BIN (only last 4 digits exposed); non-digits redacted.
     assert mask_pan("411111222333") == "********2333"
     assert mask_pan("411111222233333") == "***********3333"
     assert mask_pan("1234") == "****"
+    assert mask_pan("4111ABCD1111") == "[REDACTED_PAN]"
+
+    // Custom sensitivity lifecycle (Astra H1 & H2):
+    // 1. Explicit-spec formatting with default_spec NEVER weakens stored custom sensitivity.
+    // 2. Replacing a custom-sensitive field via `set_field` NEVER downgrades it back to Public.
+    let sens_de41_spec: Spec = Spec.iso_1987_default().with_override(FieldSpec {
+        field: 41u8,
+        length_kind: LengthKind.Fixed,
+        min_len: 8,
+        max_len: 8,
+        encoding: FieldEncoding.Alpha,
+        sensitivity: Sensitivity.OpaqueSensitive,
+    })?
+    let m41: Message = Message.new(MTI_AUTH_REQ)
+    m41.set_field_with_spec(41u8, "SECRET01", sens_de41_spec)?
+    let wire41: Vec<u8> = encode(m41, sens_de41_spec, WireFormat.Ascii)?
+    let dec41: Message = decode(wire41, sens_de41_spec, WireFormat.Ascii)?
+    let def_spec: Spec = Spec.iso_1987_default()
+    assert dec41.format_redacted_with_spec(def_spec).contains("DE41=[REDACTED]")
+    assert dec41.field_redacted_with_spec(41u8, def_spec) == .Some("[REDACTED]")
+    dec41.set_field(41u8, "SECRET02")?
+    let after_replace: str = "$dec41"
+    assert !after_replace.contains("SECRET02")
+    assert after_replace.contains("DE41=[REDACTED]")
+
+    // Structured log delimiter escaping: space and `=` cannot forge ` DE39=00` tokens.
+    let forge: Message = Message.new(MTI_AUTH_REQ)
+    forge.set_field(41u8, "A DE39=0")?
+    let forge_log: str = "$forge"
+    assert !forge_log.contains(" DE39=0")
+    assert forge_log.contains("DE41=A\\x20DE39\\=0")
+
+    // Exhaustive equivalence between default_sensitivity(de) and Spec.iso_1987_default().sensitivity_for(de).
+    for de_i in 0..=255 {
+        let de: u8 = de_i.to_u8()
+        assert default_sensitivity(de) == def_spec.sensitivity_for(de)
+    }
 
     // Default-deny for unknown field set via `set_field` without spec
     let raw_msg: Message = Message.new(MTI_AUTH_REQ)
@@ -132,21 +169,18 @@ test "adversarial bounds, overflow safety, spec validation, version lock, and ro
     assert (try Bitmap.decode_binary(tert_sec, 0)) == .Err(Error.InvalidBitmap)
 
     // Spec.with_override rejects reserved bits (0, 1, 65, 129) and unsafe lengths
-    let bad_f0: FieldSpec = FieldSpec {
-        field: 0u8, length_kind: LengthKind.Fixed, min_len: 4, max_len: 4,
-        encoding: FieldEncoding.Numeric, sensitivity: Sensitivity.Public,
+    for bad_de in [0u8, 1u8, 65u8, 129u8] {
+        let bad_def: FieldSpec = FieldSpec {
+            field: bad_de, length_kind: LengthKind.Fixed, min_len: 4, max_len: 4,
+            encoding: FieldEncoding.Numeric, sensitivity: Sensitivity.Public,
+        }
+        assert (try Spec.iso_1987_default().with_override(bad_def)) is .Err(Error.InvalidFieldNumber)
     }
-    assert (try Spec.iso_1987_default().with_override(bad_f0)).is_err()
-    let bad_f65: FieldSpec = FieldSpec {
-        field: 65u8, length_kind: LengthKind.Fixed, min_len: 8, max_len: 8,
-        encoding: FieldEncoding.Binary, sensitivity: Sensitivity.Public,
-    }
-    assert (try Spec.iso_1987_default().with_override(bad_f65)).is_err()
     let bad_huge: FieldSpec = FieldSpec {
         field: 60u8, length_kind: LengthKind.Fixed, min_len: 1000, max_len: 1000,
         encoding: FieldEncoding.Binary, sensitivity: Sensitivity.Public,
     }
-    assert (try Spec.iso_1987_default().with_override(bad_huge)).is_err()
+    assert (try Spec.iso_1987_default().with_override(bad_huge)) is .Err(Error.InvalidSpec)
 
     // ISO 8583:1993 MTI ('1100') rejected on 1987 spec!
     assert (try decode(b"11000000000000000000", spec, WireFormat.Ascii)) == .Err(Error.UnsupportedVersion)
@@ -173,8 +207,8 @@ test "adversarial bounds, overflow safety, spec validation, version lock, and ro
 test "structure-aware & random seeded fuzz: mutations across all 4 wire modes never trap" (seed: u64, mut t: std.Tape) {
     let spec: Spec = Spec.iso_1987_default()
     for _ in 0..40 {
-        // 1. Structure-aware valid message generation, roundtrip, and byte-level mutation
-        let msg: Message = Message.new(MTI_AUTH_REQ)
+        // 1. Structure-aware valid message generation (incl. LLLVAR & Binary), roundtrip, and mutations
+        let msg: Message = Message.new(if t.pick(2) == 0 { MTI_AUTH_REQ } else { MTI_REVERSAL_REQ })
         msg.set_field_with_spec(3u8, "000000", spec)?
         msg.set_field_with_spec(4u8, "000000001234", spec)?
         if t.pick(2) == 1 {
@@ -184,7 +218,11 @@ test "structure-aware & random seeded fuzz: mutations across all 4 wire modes ne
             msg.set_field_with_spec(41u8, "TERM0001", spec)?
         }
         if t.pick(2) == 1 {
+            msg.set_field_with_spec(55u8, "5A084111112222331111", spec)?
+        }
+        if t.pick(2) == 1 {
             msg.set_field_with_spec(70u8, "301", spec)?
+            msg.set_field_with_spec(128u8, "AABBCCDDEEFF0011", spec)?
         }
         let fmt: WireFormat = if t.pick(2) == 0 { WireFormat.Ascii } else { WireFormat.Bcd }
         let wire: Vec<u8> = encode(msg, spec, fmt)?
@@ -192,22 +230,26 @@ test "structure-aware & random seeded fuzz: mutations across all 4 wire modes ne
         let framed: Vec<u8> = encode_framed(msg, spec, fmt)?
         assert decode_framed(framed, spec, fmt)? == msg
 
-        // Mutate a copy (flip random byte, truncate, or append trailing byte)
-        let mut_wire: Vec<u8> = wire.clone()
-        let action: u64 = t.pick(3)
-        if action == 0 && !mut_wire.is_empty() {
-            let idx: u64 = t.pick(mut_wire.len())
-            mut_wire[idx] ^= (1u8 << (t.pick(8).to_u8()))
-        } else if action == 1 && mut_wire.len() > 1 {
-            let cut: u64 = t.pick(mut_wire.len())
-            let trunc: Vec<u8> = []
-            for i in 0..cut { trunc.push(mut_wire[i]) }
-            let _ = (try decode(trunc, spec, fmt)).is_ok()
-        } else {
-            mut_wire.push(0xFFu8)
-            assert (try decode(mut_wire, spec, fmt)).is_err()
-        }
-        let _ = (try decode(mut_wire, spec, fmt)).is_ok()
+        // Strict truncation of any valid wire or framed message MUST always fail!
+        let cut_w: u64 = t.pick(wire.len())
+        let trunc_w: Vec<u8> = []
+        for i in 0..cut_w { trunc_w.push(wire[i]) }
+        assert (try decode(trunc_w, spec, fmt)).is_err()
+
+        let cut_f: u64 = t.pick(framed.len())
+        let trunc_f: Vec<u8> = []
+        for i in 0..cut_f { trunc_f.push(framed[i]) }
+        assert (try decode_framed(trunc_f, spec, fmt)).is_err()
+
+        // Trailing bytes MUST always fail; single-bit flip MUST never trap!
+        let ext_w: Vec<u8> = wire.clone()
+        ext_w.push(0xFFu8)
+        assert (try decode(ext_w, spec, fmt)).is_err()
+
+        let mut_f: Vec<u8> = framed.clone()
+        let fidx: u64 = t.pick(mut_f.len())
+        mut_f[fidx] ^= (1u8 << (t.pick(8).to_u8()))
+        let _ = (try decode_framed(mut_f, spec, fmt)).is_ok()
 
         // 2. Arbitrary random bytes across all 4 modes (ASCII/BCD x raw/framed)
         let len: u64 = t.pick(72)

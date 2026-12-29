@@ -1,9 +1,26 @@
 namespace blood_iso8583
 
-/// PCI-DSS PAN masking:
-/// - Preserves first 6 (BIN) and last 4 digits ONLY when PAN length >= 16 (and all bytes are ASCII digits).
-/// - For lengths 5..15, masks all leading digits and preserves only the last 4 digits.
-/// - For length <= 4 or non-digit input, returns `"****"`.
+/// Combines two `Sensitivity` classifications conservatively (fail-closed):
+/// - `Public` never weakens a sensitive classification.
+/// - Conflicting sensitive classifications escalate to `OpaqueSensitive`.
+pub fn strictest_sensitivity(a: Sensitivity, b: Sensitivity) -> Sensitivity {
+    if a == b {
+        return a
+    }
+    match a {
+        .Public => b
+        _ => match b {
+            .Public => a
+            _ => Sensitivity.OpaqueSensitive
+        }
+    }
+}
+
+/// PCI-DSS PAN display masking:
+/// - Preserves first 6 (BIN) and last 4 digits ONLY when PAN length >= 16 and all bytes are ASCII digits.
+/// - For digit-only lengths 5..15, masks all leading digits and preserves only the last 4 digits.
+/// - For length <= 4, returns `"****"`.
+/// - For non-digit input of length > 4, returns `"[REDACTED_PAN]"`.
 pub fn mask_pan(pan: str) -> str {
     let b: [u8] = pan
     let n: u64 = b.len()
@@ -38,7 +55,7 @@ pub fn mask_pan(pan: str) -> str {
 }
 
 /// Redacts a single field value according to its explicit `Sensitivity` classification,
-/// and sanitizes printable public values against log-line / framing injection (`]`, `=`, controls).
+/// and escapes framing characters (`\`, `]`, `=`, spaces, and non-printable bytes) in public values.
 pub fn redact_by_sensitivity(sens: Sensitivity, raw_value: str) -> str {
     match sens {
         .Pan => mask_pan(raw_value)
@@ -50,7 +67,7 @@ pub fn redact_by_sensitivity(sens: Sensitivity, raw_value: str) -> str {
 }
 
 /// Default-deny sensitivity lookup for standalone field redaction without a custom `Spec`:
-/// uses `Spec.iso_1987_default()` for known fields and `OpaqueSensitive` for all unknown fields.
+/// matches `Spec.iso_1987_default()` for known fields and returns `OpaqueSensitive` for all unlisted fields.
 pub fn default_sensitivity(de: u8) -> Sensitivity {
     if de == 2u8 {
         Sensitivity.Pan
@@ -75,8 +92,8 @@ pub fn redact_field(de: u8, raw_value: str) -> str {
     redact_by_sensitivity(default_sensitivity(de), raw_value)
 }
 
-/// Sanitizes a public field value for single-line structured log output (escapes non-printable bytes
-/// and framing characters `]`, `\`, `\r`, `\n`).
+/// Sanitizes a public field value for unambiguous single-line structured log output
+/// (escapes `\`, `]`, `=`, ASCII space, and any non-printable bytes).
 priv fn sanitize_log_public(raw: str) -> str {
     let b: [u8] = raw
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
@@ -86,7 +103,11 @@ priv fn sanitize_log_public(raw: str) -> str {
             out.push_str("\\\\")
         } else if ch == ']' {
             out.push_str("\\]")
-        } else if ch >= 0x20u8 && ch <= 0x7Eu8 {
+        } else if ch == '=' {
+            out.push_str("\\=")
+        } else if ch == ' ' {
+            out.push_str("\\x20")
+        } else if ch > 0x20u8 && ch <= 0x7Eu8 {
             out.push_byte(ch)
         } else {
             out.push_str("\\x")

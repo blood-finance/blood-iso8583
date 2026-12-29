@@ -40,16 +40,22 @@ pub fn Message.has_secondary(msg: Message) -> bool {
     msg.bitmap.has_secondary()
 }
 
-/// Sets a data element value (DE 2..64, 66..128) using the default fail-closed sensitivity policy
-/// (any unknown/custom field is tagged `Sensitivity.OpaqueSensitive`).
+/// Sets a data element value (DE 2..64, 66..128) without a `Spec`.
+/// If the field already carries a stricter stored sensitivity on `msg`, that sensitivity is preserved
+/// (never downgraded to `Public`); new fields receive `default_sensitivity(de)` (fail-closed for unlisted fields).
 pub fn Message.set_field(mut msg: Message, de: u8, value: str) fails { Error } {
     msg.bitmap.set_field(de)?
     msg.fields.insert(de, value.clone())
-    msg.sensitivities.insert(de, default_sensitivity(de))
+    let def_sens: Sensitivity = default_sensitivity(de)
+    let eff_sens: Sensitivity = match msg.sensitivities.lookup(de) {
+        .Some(existing) => strictest_sensitivity(existing, def_sens)
+        .None => def_sens
+    }
+    msg.sensitivities.insert(de, eff_sens)
 }
 
-/// Sets a data element value validated against `spec` (recording `def.sensitivity` on the message
-/// and canonicalizing uppercase hex for `FieldEncoding.Binary` fields).
+/// Sets a data element value validated against `spec` (recording at least `def.sensitivity` on the message
+/// — never weakening an existing stricter sensitivity — and canonicalizing uppercase hex for Binary fields).
 pub fn Message.set_field_with_spec(
     mut msg: Message,
     de: u8,
@@ -60,7 +66,11 @@ pub fn Message.set_field_with_spec(
     let normalized: str = validate_and_normalize_value(def, value)?
     msg.bitmap.set_field(de)?
     msg.fields.insert(de, normalized)
-    msg.sensitivities.insert(de, def.sensitivity)
+    let eff_sens: Sensitivity = match msg.sensitivities.lookup(de) {
+        .Some(existing) => strictest_sensitivity(existing, def.sensitivity)
+        .None => def.sensitivity
+    }
+    msg.sensitivities.insert(de, eff_sens)
 }
 
 /// Returns the PCI-redacted value for a data element using the message's stored sensitivity.
@@ -73,10 +83,13 @@ pub fn Message.field_redacted(msg: Message, de: u8) -> Option<str> {
     }
 }
 
-/// Returns the PCI-redacted value for a data element using `spec` (fail-closed if unknown in `spec`).
+/// Returns the PCI-redacted value for a data element using the stricter of `msg`'s stored sensitivity
+/// and `spec.sensitivity_for(de)` (an explicit spec can tighten redaction, never weaken it).
 pub fn Message.field_redacted_with_spec(msg: Message, de: u8, spec: Spec) -> Option<str> {
     if msg.fields.lookup(de) is .Some(raw) {
-        .Some(redact_by_sensitivity(spec.sensitivity_for(de), raw))
+        let stored: Sensitivity = msg.sensitivities.lookup(de) ?? default_sensitivity(de)
+        let eff: Sensitivity = strictest_sensitivity(stored, spec.sensitivity_for(de))
+        .Some(redact_by_sensitivity(eff, raw))
     } else {
         .None
     }
@@ -113,7 +126,8 @@ pub fn Message.format_redacted(msg: Message) -> str {
     out.to_str() ?? "ISO8583[REDACTED]"
 }
 
-/// Formats the entire message safely using an explicit `Spec`'s sensitivity table.
+/// Formats the entire message safely using the stricter of each field's stored sensitivity
+/// and `spec.sensitivity_for(de)` (never downgrades a previously recorded sensitive classification).
 pub fn Message.format_redacted_with_spec(msg: Message, spec: Spec) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
     out.push_str("ISO8583[MTI=")
@@ -123,7 +137,8 @@ pub fn Message.format_redacted_with_spec(msg: Message, spec: Spec) -> str {
         if de == 65u8 { continue }
         if msg.bitmap.has_field(de) {
             if msg.fields.lookup(de) is .Some(raw) {
-                let sens: Sensitivity = spec.sensitivity_for(de)
+                let stored: Sensitivity = msg.sensitivities.lookup(de) ?? default_sensitivity(de)
+                let sens: Sensitivity = strictest_sensitivity(stored, spec.sensitivity_for(de))
                 out.push_str(" DE")
                 out.push_u64(de_u64)
                 out.push_byte('=')
