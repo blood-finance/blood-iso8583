@@ -5,6 +5,7 @@ namespace blood_iso8583
 pub enum Error {
     TruncatedFrame
     InvalidMti
+    UnsupportedVersion
     InvalidBitmap
     InvalidBcdNibble
     InvalidLengthPrefix
@@ -12,9 +13,18 @@ pub enum Error {
     FieldLengthMismatch
     UnknownField
     InvalidFieldNumber
+    InvalidSpec
     InvalidNumericValue
+    InvalidAlphaValue
     InvalidHex
     TrailingBytes
+}
+
+/// Supported ISO 8583 specification versions.
+@derive(Copy, Eq, Show)
+pub enum IsoVersion {
+    /// ISO 8583:1987 (MTI version digit `'0'`).
+    V1987
 }
 
 /// Wire encoding profile for ISO 8583 messages.
@@ -26,10 +36,11 @@ pub enum WireFormat {
     Bcd
 }
 
-/// Strongly typed 4-digit ISO 8583 Message Type Indicator (supports 1987 `'0'` and 1993 `'1'` versions).
+/// Strongly typed 4-digit ISO 8583:1987 Message Type Indicator.
+/// Fields are private so callers cannot construct non-digit or unsupported-version MTIs.
 @derive(Copy, Eq, Hash)
 pub struct Mti {
-    pub digits: [u8; 4]
+    priv digits: [u8; 4]
 }
 
 pub const MTI_AUTH_REQ: Mti = Mti { digits: b"0100" }
@@ -43,9 +54,6 @@ pub const MTI_NETWORK_RESP: Mti = Mti { digits: b"0810" }
 
 pub fn Mti.parse(s: str) -> Mti fails { Error } {
     let b: [u8] = s
-    if b.len() != 4 {
-        fail Error.InvalidMti
-    }
     Mti.from_ascii_bytes(b)?
 }
 
@@ -53,16 +61,34 @@ pub fn Mti.from_ascii_bytes(b: [u8]) -> Mti fails { Error } {
     if b.len() != 4 {
         fail Error.InvalidMti
     }
-    // Version: '0' (1987) or '1' (1993); class/function/origin: ASCII digits '0'..'9'.
-    if b[0] != '0' && b[0] != '1' {
-        fail Error.InvalidMti
-    }
-    for i in 1..4 {
+    for i in 0..4 {
         if b[i] < '0' || b[i] > '9' {
             fail Error.InvalidMti
         }
     }
+    if b[0] != '0' {
+        fail Error.UnsupportedVersion
+    }
     Mti { digits: [b[0], b[1], b[2], b[3]] }
+}
+
+pub fn Mti.validate_for_version(m: Mti, version: IsoVersion) fails { Error } {
+    for i in 0..4 {
+        if m.digits[i] < '0' || m.digits[i] > '9' {
+            fail Error.InvalidMti
+        }
+    }
+    match version {
+        .V1987 => {
+            if m.digits[0] != '0' {
+                fail Error.UnsupportedVersion
+            }
+        }
+    }
+}
+
+pub fn Mti.as_bytes(m: Mti) -> [u8; 4] {
+    m.digits
 }
 
 pub fn Mti.to_str(m: Mti) -> str {
@@ -76,15 +102,24 @@ impl std.Show for Mti {
 }
 
 /// 128-bit ISO 8583 primary (DE 1..64) + secondary (DE 65..128) bitmap.
-/// Bit 1 (`primary` MSB) is automatically set whenever any secondary field (`DE 65..128`) is present.
+/// Bit 1 (`primary` MSB) is automatically managed whenever any secondary field (`DE 66..128`) is set.
+/// Bit 65 (tertiary bitmap indicator) is rejected as unsupported.
 @derive(Copy, Eq, Hash)
 pub struct Bitmap {
-    pub primary: u64
-    pub secondary: u64
+    priv primary: u64
+    priv secondary: u64
 }
 
 pub fn Bitmap.empty() -> Bitmap {
     Bitmap { primary: 0, secondary: 0 }
+}
+
+pub fn Bitmap.primary_bits(bm: Bitmap) -> u64 {
+    bm.primary
+}
+
+pub fn Bitmap.secondary_bits(bm: Bitmap) -> u64 {
+    bm.secondary
 }
 
 pub fn Bitmap.has_secondary(bm: Bitmap) -> bool {
@@ -92,7 +127,7 @@ pub fn Bitmap.has_secondary(bm: Bitmap) -> bool {
 }
 
 pub fn Bitmap.has_field(bm: Bitmap, de: u8) -> bool {
-    if de == 0u8 || de > 128u8 {
+    if de < 2u8 || de == 65u8 || de > 128u8 {
         return false
     }
     if de <= 64u8 {
@@ -105,7 +140,7 @@ pub fn Bitmap.has_field(bm: Bitmap, de: u8) -> bool {
 }
 
 pub fn Bitmap.set_field(mut bm: Bitmap, de: u8) fails { Error } {
-    if de < 2u8 || de > 128u8 {
+    if de < 2u8 || de == 65u8 || de > 128u8 {
         fail Error.InvalidFieldNumber
     }
     if de <= 64u8 {
@@ -126,15 +161,19 @@ pub fn Bitmap.encode_binary(bm: Bitmap, mut out: std.bytes.Bytes) {
 }
 
 pub fn Bitmap.decode_binary(data: [u8], offset: u64) -> (Bitmap, u64) fails { Error } {
-    if offset + 8 > data.len() {
+    if offset > data.len() || data.len() - offset < 8 {
         fail Error.TruncatedFrame
     }
     let primary: u64 = load_u64_be(data, offset)
     if (primary & (1u64 << 63)) != 0 {
-        if offset + 16 > data.len() {
+        if data.len() - offset < 16 {
             fail Error.TruncatedFrame
         }
         let secondary: u64 = load_u64_be(data, offset + 8)
+        // Reject bit-1 set with empty secondary bitmap, or tertiary bitmap bit 65 set.
+        if secondary == 0 || (secondary & (1u64 << 63)) != 0 {
+            fail Error.InvalidBitmap
+        }
         (Bitmap { primary, secondary }, offset + 16)
     } else {
         (Bitmap { primary, secondary: 0 }, offset + 8)
@@ -149,15 +188,18 @@ pub fn Bitmap.encode_hex(bm: Bitmap, mut out: std.bytes.Bytes) {
 }
 
 pub fn Bitmap.decode_hex(data: [u8], offset: u64) -> (Bitmap, u64) fails { Error } {
-    if offset + 16 > data.len() {
+    if offset > data.len() || data.len() - offset < 16 {
         fail Error.TruncatedFrame
     }
     let primary: u64 = parse_hex_u64(data[offset..(offset + 16)])?
     if (primary & (1u64 << 63)) != 0 {
-        if offset + 32 > data.len() {
+        if data.len() - offset < 32 {
             fail Error.TruncatedFrame
         }
         let secondary: u64 = parse_hex_u64(data[(offset + 16)..(offset + 32)])?
+        if secondary == 0 || (secondary & (1u64 << 63)) != 0 {
+            fail Error.InvalidBitmap
+        }
         (Bitmap { primary, secondary }, offset + 32)
     } else {
         (Bitmap { primary, secondary: 0 }, offset + 16)

@@ -1,34 +1,42 @@
 namespace blood_iso8583
 
-priv fn sample_auth_message() -> Message fails { Error } {
+priv fn sample_auth_message(spec: Spec) -> Message fails { Error } {
     let m: Message = Message.new(MTI_AUTH_REQ)
-    m.set_field(2u8, "4111112222331111")?
-    m.set_field(3u8, "000000")?
-    m.set_field(4u8, "000000004995")?
-    m.set_field(7u8, "1230031500")?
-    m.set_field(11u8, "123456")?
-    m.set_field(22u8, "051")?
-    m.set_field(37u8, "636503123456")?
-    m.set_field(41u8, "TERM0001")?
-    m.set_field(42u8, "MERCHANT0000001")?
-    m.set_field(49u8, "036")?
+    m.set_field_with_spec(2u8, "4111112222331111", spec)?
+    m.set_field_with_spec(3u8, "000000", spec)?
+    m.set_field_with_spec(4u8, "000000004995", spec)?
+    m.set_field_with_spec(7u8, "1230031500", spec)?
+    m.set_field_with_spec(11u8, "123456", spec)?
+    m.set_field_with_spec(22u8, "051", spec)?
+    m.set_field_with_spec(37u8, "636503123456", spec)?
+    m.set_field_with_spec(41u8, "TERM0001", spec)?
+    m.set_field_with_spec(42u8, "MERCHANT0000001", spec)?
+    m.set_field_with_spec(49u8, "036", spec)?
     m
 }
 
 /// Benchmarks decoding a full `0100` card authorization request in ASCII wire format.
 pub fn bench_decode_0100_ascii(mut b: std.perf.Bencher) -> u64 {
     let spec: Spec = Spec.iso_1987_default()
-    let msg_res: Result<Message, Error> = try sample_auth_message()
+    let msg: Message = match try sample_auth_message(spec) {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            return 0
+        }
+    }
+    let wire: Vec<u8> = match try encode(msg, spec, WireFormat.Ascii) {
+        .Ok(w) => w
+        .Err(_) => {
+            assert false
+            return 0
+        }
+    }
     let acc: u64 = 0
-    if msg_res is .Ok(msg) {
-        let wire_res: Result<Vec<u8>, Error> = try encode(msg, spec, WireFormat.Ascii)
-        if wire_res is .Ok(wire) {
-            while b.step() {
-                let dec: Result<Message, Error> = try decode(wire, spec, WireFormat.Ascii)
-                if dec is .Ok(d) {
-                    acc += d.field_count()
-                }
-            }
+    while b.step() {
+        match try decode(wire, spec, WireFormat.Ascii) {
+            .Ok(d) => { acc += d.field_count() }
+            .Err(_) => { assert false }
         }
     }
     acc.black_box()
@@ -37,17 +45,21 @@ pub fn bench_decode_0100_ascii(mut b: std.perf.Bencher) -> u64 {
 /// Benchmarks encoding + decoding a full `0100` card authorization request in packed BCD wire format.
 pub fn bench_roundtrip_0100_bcd(mut b: std.perf.Bencher) -> u64 {
     let spec: Spec = Spec.iso_1987_default()
-    let msg_res: Result<Message, Error> = try sample_auth_message()
+    let msg: Message = match try sample_auth_message(spec) {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            return 0
+        }
+    }
     let acc: u64 = 0
-    if msg_res is .Ok(msg) {
-        while b.step() {
-            let wire_res: Result<Vec<u8>, Error> = try encode(msg, spec, WireFormat.Bcd)
-            if wire_res is .Ok(wire) {
-                let dec: Result<Message, Error> = try decode(wire, spec, WireFormat.Bcd)
-                if dec is .Ok(d) {
-                    acc += d.field_count()
-                }
+    while b.step() {
+        match try encode(msg, spec, WireFormat.Bcd) {
+            .Ok(wire) => match try decode(wire, spec, WireFormat.Bcd) {
+                .Ok(d) => { acc += d.field_count() }
+                .Err(_) => { assert false }
             }
+            .Err(_) => { assert false }
         }
     }
     acc.black_box()
