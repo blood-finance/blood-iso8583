@@ -1,0 +1,44 @@
+namespace blood_iso8583
+
+/// PCI-DSS PAN masking: preserves first 6 (BIN) and last 4 digits when length > 10,
+/// masking all middle digits with `*`. Shorter values mask everything except the last 4 digits.
+pub fn mask_pan(pan: str) -> str {
+    let b: [u8] = pan
+    let n: u64 = b.len()
+    if n <= 4 {
+        return "****"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    if n > 10 {
+        for i in 0..6 {
+            out.push_byte(b[i])
+        }
+        for _ in 6..(n - 4) {
+            out.push_byte('*')
+        }
+        for i in (n - 4)..n {
+            out.push_byte(b[i])
+        }
+    } else {
+        for _ in 0..(n - 4) {
+            out.push_byte('*')
+        }
+        for i in (n - 4)..n {
+            out.push_byte(b[i])
+        }
+    }
+    out.to_str() ?? "****"
+}
+
+/// Redacts a single field value according to its PCI-DSS `Sensitivity` classification.
+pub fn redact_field(de: u8, raw_value: str) -> str {
+    if de == 2u8 {
+        mask_pan(raw_value)
+    } else if de == 35u8 || de == 45u8 {
+        "[REDACTED_TRACK]"
+    } else if de == 52u8 {
+        "[REDACTED_PIN]"
+    } else {
+        raw_value.clone()
+    }
+}

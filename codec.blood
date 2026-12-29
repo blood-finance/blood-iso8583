@@ -1,0 +1,449 @@
+namespace blood_iso8583
+
+/// Parsed or constructed ISO 8583 card-network message.
+///
+/// PCI-DSS safe by default: `std.Show` and `Message.format_redacted` automatically mask
+/// DE2 (PAN), DE35/DE45 (Track 1/2), and DE52 (PIN block) so sensitive cardholder data
+/// is never accidentally leaked into logs or error diagnostics.
+@derive(Eq)
+pub struct Message {
+    pub mti: Mti
+    pub bitmap: Bitmap
+    priv fields: Map<u8, str>
+}
+
+pub fn Message.new(mti: Mti) -> Message {
+    Message {
+        mti,
+        bitmap: Bitmap.empty(),
+        fields: Map.new(),
+    }
+}
+
+/// Sets a data element value (DE 2..128) and updates the primary/secondary bitmap automatically.
+/// For `FieldEncoding.Binary` fields (e.g., DE52, DE55, DE128), store uppercase/lowercase hex text.
+pub fn Message.set_field(mut msg: Message, de: u8, value: str) fails { Error } {
+    msg.bitmap.set_field(de)?
+    msg.fields.insert(de, value.clone())
+}
+
+/// Returns the PCI-redacted value for a data element (safe for logs and UI).
+pub fn Message.field_redacted(msg: Message, de: u8) -> Option<str> {
+    if msg.fields.lookup(de) is .Some(raw) {
+        .Some(redact_field(de, raw))
+    } else {
+        .None
+    }
+}
+
+/// Explicitly accesses the unredacted raw value of a data element (opt-in for vault/HSM boundary).
+pub fn Message.raw_field_unsafe(msg: Message, de: u8) -> Option<str> {
+    msg.fields.lookup(de)
+}
+
+pub fn Message.field_count(msg: Message) -> u64 {
+    msg.fields.len()
+}
+
+/// Formats the entire message safely with all PCI-sensitive fields (PAN, Track 1/2, PIN) masked.
+pub fn Message.format_redacted(msg: Message) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("ISO8583[MTI=")
+    out.push_str(msg.mti.to_str())
+    for de_u64 in 2..=128 {
+        let de: u8 = de_u64.to_u8()
+        if msg.bitmap.has_field(de) {
+            if msg.fields.lookup(de) is .Some(raw) {
+                out.push_str(" DE")
+                out.push_u64(de_u64)
+                out.push_byte('=')
+                out.push_str(redact_field(de, raw))
+            }
+        }
+    }
+    out.push_byte(']')
+    out.to_str() ?? "ISO8583[REDACTED]"
+}
+
+impl std.Show for Message {
+    pub fn show(msg: Message, mut out: str) {
+        out.push(msg.format_redacted())
+    }
+}
+
+/// Encodes an ISO 8583 message into `WireFormat.Ascii` or `WireFormat.Bcd`.
+pub fn encode(msg: Message, spec: Spec, format: WireFormat) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    encode_into(msg, spec, format, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an ISO 8583 message into `out`.
+pub fn encode_into(
+    msg: Message,
+    spec: Spec,
+    format: WireFormat,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    match format {
+        .Ascii => {
+            out.push_bytes(msg.mti.digits)
+            msg.bitmap.encode_hex(mut out)
+        }
+        .Bcd => {
+            push_bcd_digits(msg.mti.digits, mut out)?
+            msg.bitmap.encode_binary(mut out)
+        }
+    }
+    for de_u64 in 2..=128 {
+        let de: u8 = de_u64.to_u8()
+        if !msg.bitmap.has_field(de) {
+            continue
+        }
+        let def: FieldSpec = spec.get_field(de)?
+        let val: str = msg.fields.lookup(de) ?? fail Error.UnknownField
+        encode_field(def, val, format, mut out)?
+    }
+}
+
+/// Decodes an ISO 8583 wire buffer using `spec` and `format` (`caps: []`, fuzz-hardened bounds).
+pub fn decode(data: [u8], spec: Spec, format: WireFormat) -> Message fails { Error } {
+    let pos: u64 = 0
+    let mti: Mti = match format {
+        .Ascii => {
+            if data.len() < 4 { fail Error.TruncatedFrame }
+            let m: Mti = Mti.from_ascii_bytes(data[0..4])?
+            pos = 4
+            m
+        }
+        .Bcd => {
+            if data.len() < 2 { fail Error.TruncatedFrame }
+            let mti_ascii: [u8; 4] = decode_bcd_4_digits(data[0..2])?
+            let m: Mti = Mti.from_ascii_bytes(mti_ascii)?
+            pos = 2
+            m
+        }
+    }
+    let (bitmap, next_pos) = match format {
+        .Ascii => Bitmap.decode_hex(data, pos)?
+        .Bcd => Bitmap.decode_binary(data, pos)?
+    }
+    pos = next_pos
+
+    let fields: Map<u8, str> = Map.new()
+    for de_u64 in 2..=128 {
+        let de: u8 = de_u64.to_u8()
+        if !bitmap.has_field(de) {
+            continue
+        }
+        let def: FieldSpec = spec.get_field(de)?
+        let val: str = decode_field(def, data, mut pos, format)?
+        fields.insert(de, val)
+    }
+    if pos != data.len() {
+        fail Error.TrailingBytes
+    }
+    Message { mti, bitmap, fields }
+}
+
+/// Wraps an encoded ISO 8583 payload with a standard 2-byte big-endian TCP network length header.
+pub fn encode_framed(msg: Message, spec: Spec, format: WireFormat) -> Vec<u8> fails { Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    encode_into(msg, spec, format, mut body)?
+    if body.len() > 65_535 {
+        fail Error.FieldTooLong
+    }
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 2)
+    framed.push_u16_be(body.len().to_u16())
+    framed.push_bytes(body)
+    std.bytes.Bytes.into_vec(move framed)
+}
+
+/// Decodes a 2-byte big-endian length-prefixed ISO 8583 network frame.
+pub fn decode_framed(frame: [u8], spec: Spec, format: WireFormat) -> Message fails { Error } {
+    if frame.len() < 2 {
+        fail Error.TruncatedFrame
+    }
+    let payload_len: u64 = ((frame[0].to_u64() << 8) | frame[1].to_u64())
+    if 2 + payload_len > frame.len() {
+        fail Error.TruncatedFrame
+    }
+    if 2 + payload_len < frame.len() {
+        fail Error.TrailingBytes
+    }
+    decode(frame[2..(2 + payload_len)], spec, format)?
+}
+
+priv fn encode_field(
+    def: FieldSpec,
+    val: str,
+    format: WireFormat,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    match def.encoding {
+        .Binary => {
+            let raw: Vec<u8> = std.enc.hex_decode_vec(val) catch { _ => fail Error.InvalidHex }
+            let n: u64 = raw.len()
+            check_field_len(def, n)?
+            push_length_prefix(def.length_kind, n, format, mut out)?
+            match format {
+                .Ascii => { out.push_str(std.enc.hex_str_in(raw, std.enc.Case.Upper)) }
+                .Bcd => { out.push_bytes(raw) }
+            }
+        }
+        .Numeric => {
+            let b: [u8] = val
+            for i in 0..b.len() {
+                if b[i] < '0' || b[i] > '9' {
+                    fail Error.InvalidNumericValue
+                }
+            }
+            check_field_len(def, b.len())?
+            push_length_prefix(def.length_kind, b.len(), format, mut out)?
+            match format {
+                .Ascii => { out.push_bytes(b) }
+                .Bcd => { push_bcd_digits(b, mut out)? }
+            }
+        }
+        .Alpha => {
+            let b: [u8] = val
+            check_field_len(def, b.len())?
+            push_length_prefix(def.length_kind, b.len(), format, mut out)?
+            out.push_bytes(b)
+        }
+    }
+}
+
+priv fn decode_field(
+    def: FieldSpec,
+    data: [u8],
+    mut pos: u64,
+    format: WireFormat,
+) -> str fails { Error } {
+    let n: u64 = read_length_prefix(def, data, mut pos, format)?
+    if n > def.max_len {
+        fail Error.FieldTooLong
+    }
+    match def.encoding {
+        .Binary => {
+            match format {
+                .Ascii => {
+                    let hex_len: u64 = n * 2
+                    if pos + hex_len > data.len() { fail Error.TruncatedFrame }
+                    let slice: [u8] = data[pos..(pos + hex_len)]
+                    pos += hex_len
+                    let s: str = std.text.from_utf8_slice(slice) catch { _ => fail Error.InvalidHex }
+                    // Validate valid hex bytes.
+                    let raw: Vec<u8> = std.enc.hex_decode_vec(s) catch { _ => fail Error.InvalidHex }
+                    std.enc.hex_str_in(raw, std.enc.Case.Upper)
+                }
+                .Bcd => {
+                    if pos + n > data.len() { fail Error.TruncatedFrame }
+                    let slice: [u8] = data[pos..(pos + n)]
+                    pos += n
+                    std.enc.hex_str_in(slice, std.enc.Case.Upper)
+                }
+            }
+        }
+        .Numeric => {
+            match format {
+                .Ascii => {
+                    if pos + n > data.len() { fail Error.TruncatedFrame }
+                    let slice: [u8] = data[pos..(pos + n)]
+                    for i in 0..slice.len() {
+                        if slice[i] < '0' || slice[i] > '9' { fail Error.InvalidNumericValue }
+                    }
+                    pos += n
+                    std.text.from_utf8_slice(slice) catch { _ => fail Error.InvalidNumericValue }
+                }
+                .Bcd => {
+                    let byte_len: u64 = (n + 1) / 2
+                    if pos + byte_len > data.len() { fail Error.TruncatedFrame }
+                    let digits: str = decode_bcd_digits(data[pos..(pos + byte_len)], n)?
+                    pos += byte_len
+                    digits
+                }
+            }
+        }
+        .Alpha => {
+            if pos + n > data.len() { fail Error.TruncatedFrame }
+            let slice: [u8] = data[pos..(pos + n)]
+            pos += n
+            std.text.from_utf8_slice(slice) catch { _ => fail Error.TruncatedFrame }
+        }
+    }
+}
+
+priv fn check_field_len(def: FieldSpec, n: u64) fails { Error } {
+    match def.length_kind {
+        .Fixed => {
+            if n != def.max_len { fail Error.FieldLengthMismatch }
+        }
+        .Llvar => {
+            if n > def.max_len || n > 99 { fail Error.FieldTooLong }
+        }
+        .Lllvar => {
+            if n > def.max_len || n > 999 { fail Error.FieldTooLong }
+        }
+    }
+}
+
+priv fn push_length_prefix(
+    kind: LengthKind,
+    n: u64,
+    format: WireFormat,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    match kind {
+        .Fixed => {}
+        .Llvar => {
+            if n > 99 { fail Error.FieldTooLong }
+            let d1: u8 = ((n / 10) % 10).to_u8()
+            let d0: u8 = (n % 10).to_u8()
+            match format {
+                .Ascii => {
+                    out.push_byte('0' + d1)
+                    out.push_byte('0' + d0)
+                }
+                .Bcd => {
+                    out.push_byte((d1 << 4) | d0)
+                }
+            }
+        }
+        .Lllvar => {
+            if n > 999 { fail Error.FieldTooLong }
+            let d2: u8 = ((n / 100) % 10).to_u8()
+            let d1: u8 = ((n / 10) % 10).to_u8()
+            let d0: u8 = (n % 10).to_u8()
+            match format {
+                .Ascii => {
+                    out.push_byte('0' + d2)
+                    out.push_byte('0' + d1)
+                    out.push_byte('0' + d0)
+                }
+                .Bcd => {
+                    // 2-byte right-aligned packed BCD (0 | d2, d1 | d0)
+                    out.push_byte(d2)
+                    out.push_byte((d1 << 4) | d0)
+                }
+            }
+        }
+    }
+}
+
+priv fn read_length_prefix(
+    def: FieldSpec,
+    data: [u8],
+    mut pos: u64,
+    format: WireFormat,
+) -> u64 fails { Error } {
+    match def.length_kind {
+        .Fixed => def.max_len
+        .Llvar => {
+            match format {
+                .Ascii => {
+                    if pos + 2 > data.len() { fail Error.TruncatedFrame }
+                    let n: u64 = parse_ascii_digits(data[pos..(pos + 2)])?
+                    pos += 2
+                    n
+                }
+                .Bcd => {
+                    if pos + 1 > data.len() { fail Error.TruncatedFrame }
+                    let b: u8 = data[pos]
+                    pos += 1
+                    let hi: u8 = b >> 4
+                    let lo: u8 = b & 0x0Fu8
+                    if hi > 9u8 || lo > 9u8 { fail Error.InvalidBcdNibble }
+                    hi.to_u64() * 10 + lo.to_u64()
+                }
+            }
+        }
+        .Lllvar => {
+            match format {
+                .Ascii => {
+                    if pos + 3 > data.len() { fail Error.TruncatedFrame }
+                    let n: u64 = parse_ascii_digits(data[pos..(pos + 3)])?
+                    pos += 3
+                    n
+                }
+                .Bcd => {
+                    if pos + 2 > data.len() { fail Error.TruncatedFrame }
+                    let b0: u8 = data[pos]
+                    let b1: u8 = data[pos + 1]
+                    pos += 2
+                    let d3: u8 = b0 >> 4
+                    let d2: u8 = b0 & 0x0Fu8
+                    let d1: u8 = b1 >> 4
+                    let d0: u8 = b1 & 0x0Fu8
+                    if d3 != 0u8 || d2 > 9u8 || d1 > 9u8 || d0 > 9u8 {
+                        fail Error.InvalidBcdNibble
+                    }
+                    d2.to_u64() * 100 + d1.to_u64() * 10 + d0.to_u64()
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_ascii_digits(slice: [u8]) -> u64 fails { Error } {
+    let v: u64 = 0
+    for i in 0..slice.len() {
+        let ch: u8 = slice[i]
+        if ch < '0' || ch > '9' { fail Error.InvalidLengthPrefix }
+        v = v * 10 + (ch - '0').to_u64()
+    }
+    v
+}
+
+/// Packs ASCII decimal digits into right-aligned (leading-zero-padded for odd length) BCD bytes.
+priv fn push_bcd_digits(digits: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let n: u64 = digits.len()
+    let i: u64 = 0
+    if (n % 2) == 1 {
+        let d0: u8 = digits[0]
+        if d0 < '0' || d0 > '9' { fail Error.InvalidNumericValue }
+        out.push_byte(d0 - '0')
+        i = 1
+    }
+    while i < n {
+        let hi: u8 = digits[i]
+        let lo: u8 = digits[i + 1]
+        if hi < '0' || hi > '9' || lo < '0' || lo > '9' {
+            fail Error.InvalidNumericValue
+        }
+        out.push_byte(((hi - '0') << 4) | (lo - '0'))
+        i += 2
+    }
+}
+
+priv fn decode_bcd_4_digits(b: [u8]) -> [u8; 4] fails { Error } {
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0..2 {
+        let hi: u8 = b[i] >> 4
+        let lo: u8 = b[i] & 0x0Fu8
+        if hi > 9u8 || lo > 9u8 { fail Error.InvalidBcdNibble }
+        out[i * 2] = '0' + hi
+        out[i * 2 + 1] = '0' + lo
+    }
+    out
+}
+
+priv fn decode_bcd_digits(bytes: [u8], digit_count: u64) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digit_count)
+    let odd: bool = (digit_count % 2) == 1
+    for i in 0..bytes.len() {
+        let hi: u8 = bytes[i] >> 4
+        let lo: u8 = bytes[i] & 0x0Fu8
+        if hi > 9u8 || lo > 9u8 {
+            fail Error.InvalidBcdNibble
+        }
+        if i == 0 && odd {
+            if hi != 0u8 { fail Error.InvalidBcdNibble }
+            out.push_byte('0' + lo)
+        } else {
+            out.push_byte('0' + hi)
+            out.push_byte('0' + lo)
+        }
+    }
+    out.to_str() catch { _ => fail Error.InvalidNumericValue }
+}

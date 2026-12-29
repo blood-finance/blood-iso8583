@@ -1,0 +1,100 @@
+namespace blood_iso8583
+
+/// Field length framing mode.
+@derive(Copy, Eq, Show)
+pub enum LengthKind {
+    Fixed
+    Llvar
+    Lllvar
+}
+
+/// Logical data representation of an ISO 8583 data element.
+@derive(Copy, Eq, Show)
+pub enum FieldEncoding {
+    /// Digits `'0'..'9'` (packed 2 digits/byte in `WireFormat.Bcd`, 1 byte/digit in `WireFormat.Ascii`).
+    Numeric
+    /// Printable ASCII alphanumeric / special characters.
+    Alpha
+    /// Raw binary bytes (hex-encoded in `WireFormat.Ascii`, raw bytes in `WireFormat.Bcd`).
+    Binary
+}
+
+/// PCI-DSS sensitivity classification enforced automatically by `Message.format_redacted` and `std.Show`.
+@derive(Copy, Eq, Show)
+pub enum Sensitivity {
+    Public
+    Pan
+    TrackData
+    PinBlock
+}
+
+/// Definition of one ISO 8583 data element (DE 2..128).
+@derive(Copy, Eq, Show)
+pub struct FieldSpec {
+    pub field: u8
+    pub length_kind: LengthKind
+    pub max_len: u64
+    pub encoding: FieldEncoding
+    pub sensitivity: Sensitivity
+}
+
+/// Composable ISO 8583 field table (defaults to ISO 8583:1987 with optional acquirer overrides).
+pub struct Spec {
+    priv fields: Map<u8, FieldSpec>
+}
+
+pub fn Spec.iso_1987_default() -> Spec {
+    let m: Map<u8, FieldSpec> = Map.new()
+    insert_spec(mut m, 2u8, LengthKind.Llvar, 19, FieldEncoding.Numeric, Sensitivity.Pan)
+    insert_spec(mut m, 3u8, LengthKind.Fixed, 6, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 4u8, LengthKind.Fixed, 12, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 7u8, LengthKind.Fixed, 10, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 11u8, LengthKind.Fixed, 6, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 12u8, LengthKind.Fixed, 6, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 13u8, LengthKind.Fixed, 4, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 14u8, LengthKind.Fixed, 4, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 18u8, LengthKind.Fixed, 4, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 22u8, LengthKind.Fixed, 3, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 25u8, LengthKind.Fixed, 2, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 32u8, LengthKind.Llvar, 11, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 35u8, LengthKind.Llvar, 37, FieldEncoding.Alpha, Sensitivity.TrackData)
+    insert_spec(mut m, 37u8, LengthKind.Fixed, 12, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 38u8, LengthKind.Fixed, 6, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 39u8, LengthKind.Fixed, 2, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 41u8, LengthKind.Fixed, 8, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 42u8, LengthKind.Fixed, 15, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 43u8, LengthKind.Fixed, 40, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 45u8, LengthKind.Llvar, 76, FieldEncoding.Alpha, Sensitivity.TrackData)
+    insert_spec(mut m, 48u8, LengthKind.Lllvar, 999, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 49u8, LengthKind.Fixed, 3, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 52u8, LengthKind.Fixed, 8, FieldEncoding.Binary, Sensitivity.PinBlock)
+    insert_spec(mut m, 54u8, LengthKind.Lllvar, 120, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 55u8, LengthKind.Lllvar, 999, FieldEncoding.Binary, Sensitivity.Public)
+    // Secondary bitmap fields (DE 65..128)
+    insert_spec(mut m, 70u8, LengthKind.Fixed, 3, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 90u8, LengthKind.Fixed, 42, FieldEncoding.Numeric, Sensitivity.Public)
+    insert_spec(mut m, 102u8, LengthKind.Llvar, 28, FieldEncoding.Alpha, Sensitivity.Public)
+    insert_spec(mut m, 128u8, LengthKind.Fixed, 8, FieldEncoding.Binary, Sensitivity.Public)
+    Spec { fields: m }
+}
+
+/// Adds or overrides a field specification (for custom acquirer / card-network dialects).
+pub fn Spec.with_override(move spec: Spec, def: FieldSpec) -> Spec {
+    spec.fields.insert(def.field, def)
+    spec
+}
+
+pub fn Spec.get_field(spec: Spec, de: u8) -> FieldSpec fails { Error } {
+    spec.fields.lookup(de) ?? fail Error.UnknownField
+}
+
+priv fn insert_spec(
+    mut m: Map<u8, FieldSpec>,
+    field: u8,
+    length_kind: LengthKind,
+    max_len: u64,
+    encoding: FieldEncoding,
+    sensitivity: Sensitivity,
+) {
+    m.insert(field, FieldSpec { field, length_kind, max_len, encoding, sensitivity })
+}

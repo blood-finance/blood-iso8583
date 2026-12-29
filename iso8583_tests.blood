@@ -1,0 +1,106 @@
+namespace blood_iso8583
+
+test "0100 auth request roundtrip in ASCII, packed BCD, and 2-byte TCP framing" {
+    let spec: Spec = Spec.iso_1987_default()
+    let msg: Message = Message.new(MTI_AUTH_REQ)
+    msg.set_field(2u8, "4111112222331111")?
+    msg.set_field(3u8, "000000")?
+    msg.set_field(4u8, "000000004995")?
+    msg.set_field(7u8, "1230031500")?
+    msg.set_field(11u8, "654321")?
+    msg.set_field(22u8, "051")?
+    msg.set_field(35u8, "4111112222331111=28122011234567890")?
+    msg.set_field(41u8, "TERM0001")?
+    msg.set_field(49u8, "036")?
+    msg.set_field(52u8, "0123456789ABCDEF")?
+
+    // ASCII wire format roundtrip.
+    let ascii_wire: Vec<u8> = encode(msg, spec, WireFormat.Ascii)?
+    let dec_ascii: Message = decode(ascii_wire, spec, WireFormat.Ascii)?
+    assert dec_ascii == msg
+
+    // Packed BCD wire format roundtrip (more compact on the wire than ASCII).
+    let bcd_wire: Vec<u8> = encode(msg, spec, WireFormat.Bcd)?
+    assert bcd_wire.len() < ascii_wire.len()
+    let dec_bcd: Message = decode(bcd_wire, spec, WireFormat.Bcd)?
+    assert dec_bcd == msg
+
+    // 2-byte big-endian TCP length framing roundtrip.
+    let framed: Vec<u8> = encode_framed(msg, spec, WireFormat.Bcd)?
+    assert framed.len() == bcd_wire.len() + 2
+    let dec_framed: Message = decode_framed(framed, spec, WireFormat.Bcd)?
+    assert dec_framed == msg
+}
+
+test "secondary 128-bit bitmap (DE70 & DE90) encodes and decodes cleanly" {
+    let spec: Spec = Spec.iso_1987_default()
+    let net_msg: Message = Message.new(MTI_NETWORK_REQ)
+    net_msg.set_field(7u8, "1230033000")?
+    net_msg.set_field(11u8, "000042")?
+    net_msg.set_field(70u8, "301")? // Echo test (secondary bitmap!)
+    assert net_msg.bitmap.has_secondary()
+
+    let ascii: Vec<u8> = encode(net_msg, spec, WireFormat.Ascii)?
+    assert decode(ascii, spec, WireFormat.Ascii)? == net_msg
+
+    let bcd: Vec<u8> = encode(net_msg, spec, WireFormat.Bcd)?
+    assert decode(bcd, spec, WireFormat.Bcd)? == net_msg
+}
+
+test "PCI-DSS safe-by-default redaction never leaks PAN, Track 1/2, or PIN block" {
+    let msg: Message = Message.new(MTI_AUTH_REQ)
+    let raw_pan: str = "4111119876541111"
+    let raw_track2: str = "4111119876541111=291210100000999"
+    let raw_track1: str = "B4111119876541111^CARDHOLDER/TEST^291210100000"
+    let raw_pin: str = "DEADBEEF01234567"
+
+    msg.set_field(2u8, raw_pan)?
+    msg.set_field(35u8, raw_track2)?
+    msg.set_field(45u8, raw_track1)?
+    msg.set_field(52u8, raw_pin)?
+    msg.set_field(41u8, "TERM0009")?
+
+    // Default Show / string interpolation uses format_redacted()!
+    let logged: str = "$msg"
+    assert !logged.contains(raw_pan)
+    assert !logged.contains("987654")
+    assert !logged.contains(raw_track2)
+    assert !logged.contains(raw_track1)
+    assert !logged.contains(raw_pin)
+    assert logged.contains("DE2=411111******1111")
+    assert logged.contains("DE35=[REDACTED_TRACK]")
+    assert logged.contains("DE45=[REDACTED_TRACK]")
+    assert logged.contains("DE52=[REDACTED_PIN]")
+    assert logged.contains("DE41=TERM0009")
+
+    // Explicit opt-in raw accessor still retrieves original value for HSM/vault boundary.
+    assert msg.raw_field_unsafe(2u8) == .Some(raw_pan)
+    assert msg.field_redacted(2u8) == .Some("411111******1111")
+}
+
+test "invalid BCD nibbles, truncated frames, and bad MTIs fail cleanly" {
+    let spec: Spec = Spec.iso_1987_default()
+    // Invalid BCD nibble 0x0A in MTI.
+    assert (try decode(b"\x0A\x00\x00\x00\x00\x00\x00\x00\x00\x00", spec, WireFormat.Bcd)) == .Err(Error.InvalidBcdNibble)
+    // Unsupported MTI version '9'.
+    assert (try decode(b"91000000000000000000", spec, WireFormat.Ascii)) == .Err(Error.InvalidMti)
+    // Truncated bitmap.
+    assert (try decode(b"0100ABCD", spec, WireFormat.Ascii)) == .Err(Error.TruncatedFrame)
+}
+
+test "seeded fuzz: arbitrary adversarial byte frames never panic" (seed: u64, mut t: std.Tape) {
+    let spec: Spec = Spec.iso_1987_default()
+    for _ in 0..80 {
+        let len: u64 = t.pick(64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            buf.push_byte(t.pick(256).to_u8())
+        }
+        let r1: Result<Message, Error> = try decode(buf, spec, WireFormat.Ascii)
+        let r2: Result<Message, Error> = try decode(buf, spec, WireFormat.Bcd)
+        let r3: Result<Message, Error> = try decode_framed(buf, spec, WireFormat.Bcd)
+        // Must always resolve cleanly to Ok or Err without trapping/panicking.
+        assert (r1.is_ok() || r1.is_err()) && (r2.is_ok() || r2.is_err()) && (r3.is_ok() || r3.is_err())
+    }
+    assert seed == seed
+}

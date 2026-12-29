@@ -1,0 +1,188 @@
+namespace blood_iso8583
+
+/// Recoverable ISO 8583 wire decoding, encoding, and specification errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    TruncatedFrame
+    InvalidMti
+    InvalidBitmap
+    InvalidBcdNibble
+    InvalidLengthPrefix
+    FieldTooLong
+    FieldLengthMismatch
+    UnknownField
+    InvalidFieldNumber
+    InvalidNumericValue
+    InvalidHex
+    TrailingBytes
+}
+
+/// Wire encoding profile for ISO 8583 messages.
+@derive(Copy, Eq, Show)
+pub enum WireFormat {
+    /// ASCII MTI (4B) + uppercase hex bitmap (16B or 32B) + ASCII length prefixes & values.
+    Ascii
+    /// Packed BCD MTI (2B) + raw binary bitmap (8B or 16B) + packed BCD lengths & numerics.
+    Bcd
+}
+
+/// Strongly typed 4-digit ISO 8583 Message Type Indicator (supports 1987 `'0'` and 1993 `'1'` versions).
+@derive(Copy, Eq, Hash)
+pub struct Mti {
+    pub digits: [u8; 4]
+}
+
+pub const MTI_AUTH_REQ: Mti = Mti { digits: b"0100" }
+pub const MTI_AUTH_RESP: Mti = Mti { digits: b"0110" }
+pub const MTI_FIN_REQ: Mti = Mti { digits: b"0200" }
+pub const MTI_FIN_RESP: Mti = Mti { digits: b"0210" }
+pub const MTI_REVERSAL_REQ: Mti = Mti { digits: b"0400" }
+pub const MTI_REVERSAL_RESP: Mti = Mti { digits: b"0410" }
+pub const MTI_NETWORK_REQ: Mti = Mti { digits: b"0800" }
+pub const MTI_NETWORK_RESP: Mti = Mti { digits: b"0810" }
+
+pub fn Mti.parse(s: str) -> Mti fails { Error } {
+    let b: [u8] = s
+    if b.len() != 4 {
+        fail Error.InvalidMti
+    }
+    Mti.from_ascii_bytes(b)?
+}
+
+pub fn Mti.from_ascii_bytes(b: [u8]) -> Mti fails { Error } {
+    if b.len() != 4 {
+        fail Error.InvalidMti
+    }
+    // Version: '0' (1987) or '1' (1993); class/function/origin: ASCII digits '0'..'9'.
+    if b[0] != '0' && b[0] != '1' {
+        fail Error.InvalidMti
+    }
+    for i in 1..4 {
+        if b[i] < '0' || b[i] > '9' {
+            fail Error.InvalidMti
+        }
+    }
+    Mti { digits: [b[0], b[1], b[2], b[3]] }
+}
+
+pub fn Mti.to_str(m: Mti) -> str {
+    std.text.from_utf8_slice(m.digits) ?? "0000"
+}
+
+impl std.Show for Mti {
+    pub fn show(m: Mti, mut out: str) {
+        out.push(m.to_str())
+    }
+}
+
+/// 128-bit ISO 8583 primary (DE 1..64) + secondary (DE 65..128) bitmap.
+/// Bit 1 (`primary` MSB) is automatically set whenever any secondary field (`DE 65..128`) is present.
+@derive(Copy, Eq, Hash)
+pub struct Bitmap {
+    pub primary: u64
+    pub secondary: u64
+}
+
+pub fn Bitmap.empty() -> Bitmap {
+    Bitmap { primary: 0, secondary: 0 }
+}
+
+pub fn Bitmap.has_secondary(bm: Bitmap) -> bool {
+    (bm.primary & (1u64 << 63)) != 0
+}
+
+pub fn Bitmap.has_field(bm: Bitmap, de: u8) -> bool {
+    if de == 0u8 || de > 128u8 {
+        return false
+    }
+    if de <= 64u8 {
+        let shift: u64 = 64 - de.to_u64()
+        (bm.primary & (1u64 << shift)) != 0
+    } else {
+        let shift: u64 = 128 - de.to_u64()
+        (bm.secondary & (1u64 << shift)) != 0
+    }
+}
+
+pub fn Bitmap.set_field(mut bm: Bitmap, de: u8) fails { Error } {
+    if de < 2u8 || de > 128u8 {
+        fail Error.InvalidFieldNumber
+    }
+    if de <= 64u8 {
+        let shift: u64 = 64 - de.to_u64()
+        bm.primary |= 1u64 << shift
+    } else {
+        let shift: u64 = 128 - de.to_u64()
+        bm.secondary |= 1u64 << shift
+        bm.primary |= 1u64 << 63
+    }
+}
+
+pub fn Bitmap.encode_binary(bm: Bitmap, mut out: std.bytes.Bytes) {
+    out.push_u64_be(bm.primary)
+    if bm.has_secondary() {
+        out.push_u64_be(bm.secondary)
+    }
+}
+
+pub fn Bitmap.decode_binary(data: [u8], offset: u64) -> (Bitmap, u64) fails { Error } {
+    if offset + 8 > data.len() {
+        fail Error.TruncatedFrame
+    }
+    let primary: u64 = load_u64_be(data, offset)
+    if (primary & (1u64 << 63)) != 0 {
+        if offset + 16 > data.len() {
+            fail Error.TruncatedFrame
+        }
+        let secondary: u64 = load_u64_be(data, offset + 8)
+        (Bitmap { primary, secondary }, offset + 16)
+    } else {
+        (Bitmap { primary, secondary: 0 }, offset + 8)
+    }
+}
+
+pub fn Bitmap.encode_hex(bm: Bitmap, mut out: std.bytes.Bytes) {
+    out.push_hex(bm.primary, 16, std.enc.Case.Upper)
+    if bm.has_secondary() {
+        out.push_hex(bm.secondary, 16, std.enc.Case.Upper)
+    }
+}
+
+pub fn Bitmap.decode_hex(data: [u8], offset: u64) -> (Bitmap, u64) fails { Error } {
+    if offset + 16 > data.len() {
+        fail Error.TruncatedFrame
+    }
+    let primary: u64 = parse_hex_u64(data[offset..(offset + 16)])?
+    if (primary & (1u64 << 63)) != 0 {
+        if offset + 32 > data.len() {
+            fail Error.TruncatedFrame
+        }
+        let secondary: u64 = parse_hex_u64(data[(offset + 16)..(offset + 32)])?
+        (Bitmap { primary, secondary }, offset + 32)
+    } else {
+        (Bitmap { primary, secondary: 0 }, offset + 16)
+    }
+}
+
+priv fn load_u64_be(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 56)
+        | (data[at + 1].to_u64() << 48)
+        | (data[at + 2].to_u64() << 40)
+        | (data[at + 3].to_u64() << 32)
+        | (data[at + 4].to_u64() << 24)
+        | (data[at + 5].to_u64() << 16)
+        | (data[at + 6].to_u64() << 8)
+        | data[at + 7].to_u64()
+}
+
+priv fn parse_hex_u64(hex: [u8]) -> u64 fails { Error } {
+    if hex.len() != 16 {
+        fail Error.InvalidBitmap
+    }
+    let v: u64 = 0
+    for i in 0..16 {
+        let nib: u8 = std.enc.hex_nibble(hex[i]) ?? fail Error.InvalidBitmap
+        v = (v << 4) | nib.to_u64()
+    }
+    v
+}

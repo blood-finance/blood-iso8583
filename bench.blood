@@ -1,0 +1,54 @@
+namespace blood_iso8583
+
+priv fn sample_auth_message() -> Message fails { Error } {
+    let m: Message = Message.new(MTI_AUTH_REQ)
+    m.set_field(2u8, "4111112222331111")?
+    m.set_field(3u8, "000000")?
+    m.set_field(4u8, "000000004995")?
+    m.set_field(7u8, "1230031500")?
+    m.set_field(11u8, "123456")?
+    m.set_field(22u8, "051")?
+    m.set_field(37u8, "636503123456")?
+    m.set_field(41u8, "TERM0001")?
+    m.set_field(42u8, "MERCHANT0000001")?
+    m.set_field(49u8, "036")?
+    m
+}
+
+/// Benchmarks decoding a full `0100` card authorization request in ASCII wire format.
+pub fn bench_decode_0100_ascii(mut b: std.perf.Bencher) -> u64 {
+    let spec: Spec = Spec.iso_1987_default()
+    let msg_res: Result<Message, Error> = try sample_auth_message()
+    let acc: u64 = 0
+    if msg_res is .Ok(msg) {
+        let wire_res: Result<Vec<u8>, Error> = try encode(msg, spec, WireFormat.Ascii)
+        if wire_res is .Ok(wire) {
+            while b.step() {
+                let dec: Result<Message, Error> = try decode(wire, spec, WireFormat.Ascii)
+                if dec is .Ok(d) {
+                    acc += d.field_count()
+                }
+            }
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks encoding + decoding a full `0100` card authorization request in packed BCD wire format.
+pub fn bench_roundtrip_0100_bcd(mut b: std.perf.Bencher) -> u64 {
+    let spec: Spec = Spec.iso_1987_default()
+    let msg_res: Result<Message, Error> = try sample_auth_message()
+    let acc: u64 = 0
+    if msg_res is .Ok(msg) {
+        while b.step() {
+            let wire_res: Result<Vec<u8>, Error> = try encode(msg, spec, WireFormat.Bcd)
+            if wire_res is .Ok(wire) {
+                let dec: Result<Message, Error> = try decode(wire, spec, WireFormat.Bcd)
+                if dec is .Ok(d) {
+                    acc += d.field_count()
+                }
+            }
+        }
+    }
+    acc.black_box()
+}

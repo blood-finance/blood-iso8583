@@ -1,0 +1,5 @@
+Package {
+    name: "blood_iso8583"
+    version: "0.1.0"
+    caps: []
+}
