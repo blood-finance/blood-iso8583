@@ -4,6 +4,17 @@
 
 **`blood-iso8583`** is a zero-capability (`caps: []`) ISO 8583:1987-compatible card-network bitmap & field codec written in [Blood](https://github.com/anomalyco/blood) with **default display masking under `Spec.iso_1987_default()`**.
 
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 8/8 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,142–1,143 edges observed across runs) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.25%** (240/263 killed, **0 unviable**, **100%** on `spec.blood`, **98.44%** on `redact.blood`) |
+| **Seeded Boundary Sweeps** | **50/50** native `-O3` prefix-truncation, trailing-byte, and random-byte sweeps (raw & framed) |
+| **Native `-O3` Speed** | `decode_0100_ascii`: **379.8 ns** (vs. Rust `-O3` 272.0 ns — **1.40x Rust**, Python 6,264 ns — **16.5x faster than Python**) — see [bench/compare](bench/compare/README.md) |
+
 ## Features & Dialect Conventions (`v0.1.0`)
 
 - **Zero host capabilities (`caps: []`):** Pure wire codec declaring `caps: []` and zero production `needs { ... }` host services.
