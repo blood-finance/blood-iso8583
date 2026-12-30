@@ -1,8 +1,30 @@
-# `blood-iso8583`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-iso8583 — ISO 8583:1987 128-bit bitmap ASCII/BCD card codec with default display masking" width="100%" />
+  </picture>
+</div>
 
-**A zero-capability (`caps: []`) ISO 8583:1987-compatible card-network bitmap and field codec with default display masking written in [Blood](https://github.com/anomalyco/blood).**
+<p align="center">
+  <strong>ISO 8583:1987 128-bit bitmap ASCII/BCD card codec with default display masking.</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Implements an **ISO 8583:1987-compatible bitmap and field codec** with a configurable 29-field default profile (MTI version `'0'`; 1993/2003 MTIs are rejected). Display masking does not constitute PCI-DSS certification or stored-data protection; do not use in production cardholder data environments without an audit.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-91.25%25-238636?style=flat-square" alt="Mutation kill rate 91.25%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
+
+<p align="center">
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="https://github.com/blood-finance">Blood Finance Org</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Verification & Performance Scorecard
 
