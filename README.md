@@ -2,11 +2,11 @@
 
 **A zero-capability (`caps: []`) ISO 8583:1987-compatible card-network bitmap and field codec with default display masking written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements an **ISO 8583:1987-compatible bitmap and field codec** with a configurable 29-field default profile (MTI version `'0'`; 1993/2003 MTIs are rejected). Display masking does not constitute PCI-DSS certification or stored-data protection; do not use in production cardholder data environments without an audit.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Implements an **ISO 8583:1987-compatible bitmap and field codec** with a configurable 29-field default profile (MTI version `'0'`; 1993/2003 MTIs are rejected). Display masking does not constitute PCI-DSS certification or stored-data protection; do not use in production cardholder data environments without an audit.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 8/8 VM & `-O3` · `--guard=underflow` · `--asan` *(note: `--ubsan` also passes, instruments C/ObjC only)* |
