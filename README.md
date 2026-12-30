@@ -1,8 +1,8 @@
 # `blood-iso8583`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements an **ISO 8583:1987-compatible bitmap and field codec** with a configurable 29-field default profile (MTI version `'0'`; 1993/2003 MTIs are rejected). Display masking does not constitute PCI-DSS certification or stored-data protection; do not use in production cardholder data environments without an audit.
+**A zero-capability (`caps: []`) ISO 8583:1987-compatible card-network bitmap and field codec with default display masking written in [Blood](https://github.com/anomalyco/blood).**
 
-**`blood-iso8583`** is a zero-capability (`caps: []`) ISO 8583:1987-compatible card-network bitmap & field codec written in [Blood](https://github.com/anomalyco/blood) with **default display masking under `Spec.iso_1987_default()`**.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Implements an **ISO 8583:1987-compatible bitmap and field codec** with a configurable 29-field default profile (MTI version `'0'`; 1993/2003 MTIs are rejected). Display masking does not constitute PCI-DSS certification or stored-data protection; do not use in production cardholder data environments without an audit.
 
 ## Verification & Performance Scorecard
 
@@ -36,6 +36,8 @@
 ```sh
 blood pkg add github:blood-finance/blood-iso8583@v0.1.0 --name blood_iso8583
 ```
+
+> Star `blood-iso8583` to keep ASCII/BCD 128-bit bitmap codecs and default PAN/Track/PIN display masking handy.
 
 ## Verification & Benchmarks
 
