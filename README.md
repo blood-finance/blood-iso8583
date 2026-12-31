@@ -59,6 +59,25 @@
 blood pkg add github:blood-finance/blood-iso8583@v0.1.0 --name blood_iso8583
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_iso8583"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-iso8583"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_iso8583
+```
+
 > Star `blood-iso8583` to keep ASCII/BCD 128-bit bitmap codecs and default PAN/Track/PIN display masking handy.
 
 ## Verification & Benchmarks
@@ -87,7 +106,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
